@@ -545,6 +545,8 @@ def _ensure_v73_columns():
         ("concursos_monitorados", "raiox_data", "TEXT"),
         ("concursos_monitorados", "inscritos", "TEXT"),
         ("concursos_monitorados", "link_concurso", "TEXT"),
+        # 17/12/2026: hash da ultima ficha enviada ao Sentinela (envio idempotente).
+        ("concursos_monitorados", "ficha_hash", "TEXT"),
     ]
     try:
         with db_conn() as conn:
@@ -4199,6 +4201,9 @@ Diga em que FASE esta o dinheiro agora. Ex: se a objetiva acabou e vem TAF/medic
   "proxima_data": "data da proxima etapa/evento (DD/MM/AAAA) ou vazio",
   "nota_minima_aprovacao": "nota minima para aprovacao, se houver, ou vazio",
   "nota_minima_qualificado": "nota minima para qualificacao/classificacao, se houver, ou vazio",
+  "valor_questao": "pontos por questao da objetiva (ex: 1) ou vazio",
+  "pontos_por_disciplina": [{{"disciplina": "nome", "pontos_por_questao": "valor"}}],
+  "link_edital": "URL do edital entre as fontes, ou vazio",
   "notas_corte_modalidade": [
     {{"cargo_genero": "cargo ou cargo/genero", "ampla": "nota ou vazio", "ppp": "nota ou vazio", "pcd": "nota ou vazio", "indigena_quilombola": "nota ou vazio", "hipossuficiente": "nota ou vazio"}}
   ],
@@ -4213,7 +4218,7 @@ Diga em que FASE esta o dinheiro agora. Ex: se a objetiva acabou e vem TAF/medic
   "encontrou_dados": true
 }}
 
-Preencha notas_corte_modalidade SO se encontrar as notas de corte reais por modalidade (ampla concorrencia, PPP/negros, PcD, indigena/quilombola, hipossuficiente). Se nao houver, deixe a lista vazia. Ordene a linha_do_tempo da mais antiga para a mais recente. Se nao encontrar dados confiaveis, retorne encontrou_dados=false. NUNCA invente datas, vagas, notas ou questoes."""
+pontos_por_disciplina so se o peso variar por disciplina; senao lista vazia. Preencha notas_corte_modalidade SO se encontrar as notas de corte reais por modalidade (ampla concorrencia, PPP/negros, PcD, indigena/quilombola, hipossuficiente). Se nao houver, deixe a lista vazia. Ordene a linha_do_tempo da mais antiga para a mais recente. Se nao encontrar dados confiaveis, retorne encontrou_dados=false. NUNCA invente datas, vagas, notas ou questoes."""
 
     try:
         client = anthropic.Anthropic(api_key=api_key, timeout=240.0, max_retries=2)
@@ -4352,6 +4357,7 @@ def api_pesquisar():
                     "UPDATE concursos_monitorados SET raiox_json=?, raiox_data=? WHERE id=?",
                     (json.dumps(relatorio, ensure_ascii=False), agora, int(salvar_em))
                 )
+            enviar_ficha_async(int(salvar_em))
         except Exception as e:
             log.warning("salvar raiox falhou: %s", e)
     return jsonify({"ok": True, "relatorio": relatorio})
@@ -4371,10 +4377,216 @@ def api_salvar_raiox(concurso_id):
                 "UPDATE concursos_monitorados SET raiox_json=?, raiox_data=? WHERE id=?",
                 (json.dumps(relatorio, ensure_ascii=False), agora, concurso_id)
             )
+        enviar_ficha_async(concurso_id)
         return jsonify({"ok": True, "id": concurso_id})
     except Exception as e:
         log.error("api_salvar_raiox erro: %s", e)
         return jsonify({"erro": str(e)}), 500
+
+
+# ---------------------------------------------------------------------------
+# 17/12/2026 - FICHA DO CONCURSO para o Sentinela (Comercial).
+# Fala do dono: "Se nos ja temos todas essas informacoes no radar, por que
+# fazer essa pesquisa? ... Um texto bem simples por concurso". E, aprovado:
+# "Peca ao radar para ja atualizar sua ficha automaticamente a cada novidade
+# do concurso. E a cada concurso novo mapeado".
+# Tudo aqui e montado por CODIGO a partir do raio-x ja salvo: NENHUMA chamada
+# a IA. Falha de envio nao quebra o Radar (o backfill ao subir tenta de novo,
+# pois o ficha_hash so e gravado apos envio OK).
+# Desligar: RADAR_FICHA_SENTINELA=0.
+# ---------------------------------------------------------------------------
+def _url_ficha_sentinela():
+    """Calculada a cada envio (revisao 17/12/2026): segue a base atual do Comercial."""
+    return _comercial_base() + "/api/radar/ficha-concurso"
+
+
+def _ficha_ligada():
+    return os.environ.get("RADAR_FICHA_SENTINELA", "1").strip().lower() not in ("0", "false", "nao", "off")
+
+
+def _link_edital_das_fontes(raiox):
+    link = str(raiox.get("link_edital") or "").strip()
+    if link:
+        return link
+    for f in raiox.get("fontes") or []:
+        f = str(f or "")
+        if "edital" in f.lower() and f.startswith("http"):
+            return f
+    return ""
+
+
+def montar_ficha(concurso, raiox, data_atualizacao=None):
+    """Monta a ficha (dict) de um concurso a partir do raio-x salvo. Sem IA."""
+    raiox = raiox or {}
+    concurso = concurso or {}
+    etapas = [str(e).strip() for e in (raiox.get("proximas_etapas") or []) if str(e).strip()]
+    ppd = []
+    for it in raiox.get("pontos_por_disciplina") or []:
+        if isinstance(it, dict) and str(it.get("disciplina") or "").strip():
+            ppd.append({"disciplina": str(it.get("disciplina")).strip(),
+                        "pontos_por_questao": str(it.get("pontos_por_questao") or "").strip()})
+    ficha = {
+        "radar_id": concurso.get("id"),
+        "codigo": str(concurso.get("nome") or raiox.get("concurso") or "").strip(),
+        "nome": str(raiox.get("concurso") or concurso.get("nome") or "").strip(),
+        "banca": str(raiox.get("banca") or concurso.get("banca") or "").strip(),
+        "cargo": str(raiox.get("cargo") or "").strip(),
+        "fase_atual": str(raiox.get("fase_atual") or "").strip(),
+        "proxima_data": str(raiox.get("proxima_data") or "").strip(),
+        "proximas_etapas": etapas[:5],
+        "nota_minima_aprovacao": str(raiox.get("nota_minima_aprovacao") or "").strip(),
+        "nota_minima_qualificado": str(raiox.get("nota_minima_qualificado") or "").strip(),
+        "valor_questao": str(raiox.get("valor_questao") or "").strip(),
+        "pontos_por_disciplina": ppd,
+        "link_edital": _link_edital_das_fontes(raiox),
+        "data_atualizacao": data_atualizacao or concurso.get("raiox_data") or "",
+    }
+    ficha["texto"] = texto_simples_ficha(ficha)
+    return ficha
+
+
+def texto_simples_ficha(f):
+    """Texto de 1-3 linhas, montado por codigo. Ex.:
+    'PMERJ 2014 · Objetiva · minima: 50 pontos · questao: 1 ponto · fase atual: ... · edital: <link>'"""
+    partes = [f.get("codigo") or f.get("nome") or "Concurso"]
+    if f.get("banca"):
+        partes.append(f["banca"])
+    if f.get("cargo"):
+        partes.append(f["cargo"])
+    if f.get("nota_minima_aprovacao"):
+        partes.append("minima: " + f["nota_minima_aprovacao"])
+    if f.get("nota_minima_qualificado"):
+        partes.append("qualificacao: " + f["nota_minima_qualificado"])
+    if f.get("valor_questao"):
+        partes.append("questao: " + f["valor_questao"])
+    elif f.get("pontos_por_disciplina"):
+        partes.append("questao: " + "; ".join(
+            f"{d['disciplina']} {d['pontos_por_questao']}" for d in f["pontos_por_disciplina"][:4]))
+    linha1 = " · ".join(partes)
+    l2 = []
+    if f.get("fase_atual"):
+        l2.append("fase atual: " + f["fase_atual"][:160])
+    prox = f.get("proxima_data") or ""
+    if f.get("proximas_etapas"):
+        prox = (prox + " " if prox else "") + f["proximas_etapas"][0][:100]
+    if prox:
+        l2.append("proxima: " + prox)
+    linhas = [linha1]
+    if l2:
+        linhas.append(" · ".join(l2))
+    if f.get("link_edital"):
+        linhas.append("edital: " + f["link_edital"])
+    return "\n".join(linhas)
+
+
+def _ficha_hash(ficha):
+    import hashlib
+    base = dict(ficha)
+    base.pop("data_atualizacao", None)
+    return hashlib.sha1(json.dumps(base, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _post_ficha(ficha):
+    req = urllib.request.Request(
+        _url_ficha_sentinela(),
+        data=json.dumps(ficha, ensure_ascii=False).encode("utf-8"),
+        headers=_headers_comercial(),
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return resp.status < 300
+
+
+def enviar_ficha(concurso_id, forcar=False):
+    """Envia a ficha de UM concurso. Retorna 'enviada'|'igual'|'sem_raiox'|'desligado'|'falhou'.
+    Nunca levanta excecao."""
+    if not _ficha_ligada():
+        return "desligado"
+    try:
+        with db_conn() as conn:
+            row = conn.execute("SELECT * FROM concursos_monitorados WHERE id = ?", (concurso_id,)).fetchone()
+        if not row:
+            return "sem_raiox"
+        c = _dict_from_row(row)
+        if not c.get("raiox_json"):
+            return "sem_raiox"
+        raiox = json.loads(c["raiox_json"])
+        ficha = montar_ficha(c, raiox)
+        h = _ficha_hash(ficha)
+        if not forcar and c.get("ficha_hash") == h:
+            return "igual"
+        if not _post_ficha(ficha):
+            return "falhou"
+        with db_conn() as conn:
+            conn.execute("UPDATE concursos_monitorados SET ficha_hash=? WHERE id=?", (h, concurso_id))
+        return "enviada"
+    except Exception as e:
+        log.warning("ficha sentinela: falha concurso %s (%s) - tenta depois", concurso_id, e)
+        return "falhou"
+
+
+def enviar_ficha_async(concurso_id):
+    """Dispara o envio em thread: o salvamento do raio-x nunca espera a rede."""
+    try:
+        threading.Thread(target=enviar_ficha, args=(concurso_id,), daemon=True).start()
+    except Exception:
+        pass
+
+
+def _trava_backfill():
+    """Revisao 17/12/2026: so UM processo (worker do gunicorn) faz o backfill por vez.
+    Trava de arquivo nao bloqueante ao lado do banco; quem nao pega, pula."""
+    try:
+        import fcntl
+        fh = open(str(DB_PATH.parent / ".ficha_backfill.lock"), "w")
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fh
+    except Exception:
+        return None
+
+
+def backfill_fichas(forcar=False):
+    """Envio unico/idempotente de todos os concursos com raio-x (so manda o que mudou)."""
+    if not _ficha_ligada():
+        return {"desligado": 1}
+    trava = _trava_backfill()
+    if trava is None:
+        return {"em_andamento": 1}
+    try:
+        return _backfill_fichas(forcar)
+    finally:
+        try:
+            trava.close()
+        except Exception:
+            pass
+
+
+def _backfill_fichas(forcar=False):
+    res = {}
+    try:
+        with db_conn() as conn:
+            ids = [r[0] for r in conn.execute(
+                "SELECT id FROM concursos_monitorados WHERE raiox_json IS NOT NULL AND raiox_json != ''"
+            ).fetchall()]
+    except Exception as e:
+        log.warning("backfill fichas: %s", e)
+        return {"erro": 1}
+    for cid in ids:
+        r = enviar_ficha(cid, forcar=forcar)
+        res[r] = res.get(r, 0) + 1
+    log.info("backfill fichas sentinela: %s", res)
+    return res
+
+
+@app.route("/api/fichas/enviar-sentinela", methods=["POST"])
+def api_fichas_enviar_sentinela():
+    """17/12/2026: botao/rota de backfill das fichas. ?forcar=1 reenvia todas.
+    Revisao: com RADAR_TOKEN definida, exige X-Radar-Token igual (mesma token do canal)."""
+    tok = os.environ.get("RADAR_TOKEN", "").strip()
+    if tok and (request.headers.get("X-Radar-Token") or "").strip() != tok:
+        return jsonify({"ok": False, "erro": "token invalido ou ausente"}), 401
+    forcar = str(request.args.get("forcar", "")).strip() in ("1", "true")
+    return jsonify({"ok": True, "resultado": backfill_fichas(forcar=forcar)})
 
 
 @app.route("/api/concursos/<int:concurso_id>/ficha", methods=["GET"])
@@ -4914,6 +5126,9 @@ _ensure_triagem_columns()
 _ensure_v73_columns()
 _ensure_v8_columns()
 _ensure_v82_schema()
+# 17/12/2026: ao subir, manda ao Sentinela as fichas novas/alteradas (idempotente, em thread).
+if os.environ.get("RADAR_FICHA_BACKFILL_AO_SUBIR", "1") != "0":
+    threading.Thread(target=backfill_fichas, daemon=True).start()
 
 
 # Logo PNG transparente embutido (gerado a partir da logo Silva Pinto)
